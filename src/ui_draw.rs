@@ -322,18 +322,6 @@ impl<'a> Canvas<'a> {
         self.draw_line_aa(cx + d, cy - d, cx - d, cy + d, t, col);
     }
 
-    pub fn draw_icon_return(&mut self, cx: f32, cy: f32, s: f32, col: Rgba) {
-        let t = (1.35 * s).max(1.1);
-        let rx = cx + 3.2 * s;
-        let lx = cx - 3.2 * s;
-        let ty = cy - 2.6 * s;
-        let by = cy + 0.7 * s;
-        self.draw_line_aa(rx, ty, rx, by, t, col);
-        self.draw_line_aa(rx, by, lx, by, t, col);
-        self.draw_line_aa(lx, by, lx + 2.2 * s, by - 2.1 * s, t, col);
-        self.draw_line_aa(lx, by, lx + 2.2 * s, by + 2.1 * s, t, col);
-    }
-
     pub fn draw_corner_bracket(
         &mut self,
         corner_x: i32,

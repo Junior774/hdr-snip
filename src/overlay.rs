@@ -213,6 +213,7 @@ impl OverlayState {
         let w_kbd_s = measure_text_w(tmp_dc, self.font_keycap, "S");
         let w_kbd_f = measure_text_w(tmp_dc, self.font_keycap, "F");
         let w_kbd_esc = measure_text_w(tmp_dc, self.font_keycap, "Esc");
+        let w_kbd_copy = measure_text_w(tmp_dc, self.font_keycap, "C / ↵");
         unsafe {
             let _ = DeleteDC(tmp_dc);
         }
@@ -241,9 +242,9 @@ impl OverlayState {
             Spec {
                 kind: ToolbarBtn::Copy,
                 label: "Copiar",
-                keycap: "",
+                keycap: "C / ↵",
                 label_w: w_copy,
-                kbd_w: self.px(21.0),
+                kbd_w: (w_kbd_copy + kbd_pad_x * 2).max(self.px(19.0)),
                 pad_l: self.px(11.0),
                 pad_r: self.px(9.0),
                 gap_icon_lbl: self.px(7.0),
@@ -717,14 +718,6 @@ impl OverlayState {
                 canvas.fill_round_rect(kr.left as f32, kr.top as f32, kw, kh, kbd_rad, kbg);
                 canvas.stroke_round_rect(kr.left as f32, kr.top as f32, kw, kh, kbd_rad, 1.0, kbd);
 
-                if b.kind == ToolbarBtn::Copy {
-                    canvas.draw_icon_return(
-                        kr.left as f32 + kw * 0.5,
-                        kr.top as f32 + kh * 0.5,
-                        s,
-                        COL_ICON_WHITE,
-                    );
-                }
             }
         }
 
