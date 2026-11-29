@@ -97,6 +97,7 @@ struct ButtonLayout {
     icon_cx: f32,
     text_x: i32,
     keycap_rect: RECT,
+    sub_keycap_rect: Option<RECT>,
 }
 
 struct OverlayState {
@@ -213,7 +214,7 @@ impl OverlayState {
         let w_kbd_s = measure_text_w(tmp_dc, self.font_keycap, "S");
         let w_kbd_f = measure_text_w(tmp_dc, self.font_keycap, "F");
         let w_kbd_esc = measure_text_w(tmp_dc, self.font_keycap, "Esc");
-        let w_kbd_copy = measure_text_w(tmp_dc, self.font_keycap, "C / ↵");
+        let w_kbd_c = measure_text_w(tmp_dc, self.font_keycap, "C");
         unsafe {
             let _ = DeleteDC(tmp_dc);
         }
@@ -225,6 +226,9 @@ impl OverlayState {
         let icon_w = self.px(14.0);
         let kbd_h = self.px(19.0);
         let kbd_pad_x = self.px(6.0);
+        let kbd_gap = self.px(4.0);
+        let cw_c = (w_kbd_c + kbd_pad_x * 2).max(self.px(19.0));
+        let arrow_w = self.px(21.0);
 
         struct Spec {
             kind: ToolbarBtn,
@@ -232,6 +236,7 @@ impl OverlayState {
             keycap: &'static str,
             label_w: i32,
             kbd_w: i32,
+            kbd_first_w: Option<i32>,
             pad_l: i32,
             pad_r: i32,
             gap_icon_lbl: i32,
@@ -242,9 +247,10 @@ impl OverlayState {
             Spec {
                 kind: ToolbarBtn::Copy,
                 label: "Copiar",
-                keycap: "C / ↵",
+                keycap: "C",
                 label_w: w_copy,
-                kbd_w: (w_kbd_copy + kbd_pad_x * 2).max(self.px(19.0)),
+                kbd_w: cw_c + kbd_gap + arrow_w,
+                kbd_first_w: Some(cw_c),
                 pad_l: self.px(11.0),
                 pad_r: self.px(9.0),
                 gap_icon_lbl: self.px(7.0),
@@ -256,6 +262,7 @@ impl OverlayState {
                 keycap: "S",
                 label_w: w_save,
                 kbd_w: (w_kbd_s + kbd_pad_x * 2).max(self.px(19.0)),
+                kbd_first_w: None,
                 pad_l: self.px(10.0),
                 pad_r: self.px(9.0),
                 gap_icon_lbl: self.px(6.0),
@@ -267,6 +274,7 @@ impl OverlayState {
                 keycap: "F",
                 label_w: w_full,
                 kbd_w: (w_kbd_f + kbd_pad_x * 2).max(self.px(19.0)),
+                kbd_first_w: None,
                 pad_l: self.px(10.0),
                 pad_r: self.px(9.0),
                 gap_icon_lbl: self.px(6.0),
@@ -278,6 +286,7 @@ impl OverlayState {
                 keycap: "Esc",
                 label_w: 0,
                 kbd_w: (w_kbd_esc + kbd_pad_x * 2).max(self.px(28.0)),
+                kbd_first_w: None,
                 pad_l: self.px(9.0),
                 pad_r: self.px(9.0),
                 gap_icon_lbl: 0,
@@ -334,6 +343,32 @@ impl OverlayState {
             let text_x = cx + sp.pad_l + icon_w + sp.gap_icon_lbl;
             let kbd_x = cx + bw - sp.pad_r - sp.kbd_w;
 
+            let (keycap_rect, sub_keycap_rect) = if let Some(cw) = sp.kbd_first_w {
+                let first = RECT {
+                    left: kbd_x,
+                    top: kbd_y,
+                    right: kbd_x + cw,
+                    bottom: kbd_y + kbd_h,
+                };
+                let second = RECT {
+                    left: kbd_x + cw + kbd_gap,
+                    top: kbd_y,
+                    right: kbd_x + sp.kbd_w,
+                    bottom: kbd_y + kbd_h,
+                };
+                (first, Some(second))
+            } else {
+                (
+                    RECT {
+                        left: kbd_x,
+                        top: kbd_y,
+                        right: kbd_x + sp.kbd_w,
+                        bottom: kbd_y + kbd_h,
+                    },
+                    None,
+                )
+            };
+
             self.buttons.push(ButtonLayout {
                 kind: sp.kind,
                 rect: RECT {
@@ -346,12 +381,8 @@ impl OverlayState {
                 keycap: sp.keycap,
                 icon_cx,
                 text_x,
-                keycap_rect: RECT {
-                    left: kbd_x,
-                    top: kbd_y,
-                    right: kbd_x + sp.kbd_w,
-                    bottom: kbd_y + kbd_h,
-                },
+                keycap_rect,
+                sub_keycap_rect,
             });
 
             if idx == 2 {
@@ -717,7 +748,25 @@ impl OverlayState {
                 };
                 canvas.fill_round_rect(kr.left as f32, kr.top as f32, kw, kh, kbd_rad, kbg);
                 canvas.stroke_round_rect(kr.left as f32, kr.top as f32, kw, kh, kbd_rad, 1.0, kbd);
-
+                if let Some(sub) = b.sub_keycap_rect {
+                    let sw = (sub.right - sub.left) as f32;
+                    canvas.fill_round_rect(sub.left as f32, sub.top as f32, sw, kh, kbd_rad, kbg);
+                    canvas.stroke_round_rect(
+                        sub.left as f32,
+                        sub.top as f32,
+                        sw,
+                        kh,
+                        kbd_rad,
+                        1.0,
+                        kbd,
+                    );
+                    canvas.draw_icon_return(
+                        sub.left as f32 + sw * 0.5,
+                        sub.top as f32 + kh * 0.5,
+                        s,
+                        COL_ICON_WHITE,
+                    );
+                }
             }
         }
 
@@ -826,10 +875,16 @@ impl OverlayState {
                     }
                     if !b.keycap.is_empty() {
                         SelectObject(mem_dc, self.font_keycap);
-                        let col = if b.kind == ToolbarBtn::Cancel && hovered {
-                            colorref(254, 205, 211)
-                        } else {
-                            colorref(203, 213, 225)
+                        let col = match b.kind {
+                            ToolbarBtn::Copy => colorref(255, 255, 255),
+                            ToolbarBtn::Cancel => {
+                                if hovered {
+                                    colorref(254, 205, 211)
+                                } else {
+                                    colorref(203, 213, 225)
+                                }
+                            }
+                            _ => colorref(203, 213, 225),
                         };
                         SetTextColor(mem_dc, col);
                         let mut kr = b.keycap_rect;
