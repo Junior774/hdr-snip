@@ -6,12 +6,12 @@ use windows::Win32::Foundation::{
     COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject,
-    DrawTextW, EndPaint, GdiFlush, GetTextExtentPoint32W, InvalidateRect, MonitorFromPoint,
-    SelectObject, SetBkMode, SetTextColor, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY,
-    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_LEFT,
-    DT_SINGLELINE, DT_VCENTER, FF_MODERN, FF_SWISS, FIXED_PITCH, FW_MEDIUM, FW_SEMIBOLD, HBITMAP,
-    HDC, HFONT, MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
+    BeginPaint, BitBlt, CreateCompatibleDC, CreateFontW, DeleteDC, DeleteObject, DrawTextW,
+    EndPaint, GdiFlush, GetTextExtentPoint32W, InvalidateRect, MonitorFromPoint, SelectObject,
+    SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
+    DEFAULT_PITCH, DT_CENTER, DT_LEFT, DT_SINGLELINE, DT_VCENTER, FF_MODERN, FF_SWISS, FIXED_PITCH,
+    FW_MEDIUM, FW_SEMIBOLD, HDC, HFONT, MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
+    SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
@@ -29,7 +29,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::capture::CapturedScreen;
-use crate::clipboard::{copy_crop_to_clipboard, prompt_save_png_dialog, save_crop_png};
+use crate::clipboard::{
+    copy_crop_to_clipboard, prompt_save_png_dialog, save_crop_png, write_bgra_png,
+};
+use crate::dib::Dib;
 use crate::ui_draw::{Canvas, Rgba};
 
 const COL_SURFACE: Rgba = Rgba::new(17, 19, 23, 244);
@@ -103,10 +106,7 @@ struct ButtonLayout {
 struct OverlayState {
     screen: CapturedScreen,
     scale: f32,
-    bmp_bright: HBITMAP,
-    bmp_dim: HBITMAP,
-    bmp_back: HBITMAP,
-    back_bits: *mut u8,
+    bmp_back: Dib,
     font_ui_bold: HFONT,
     font_ui_med: HFONT,
     font_mono: HFONT,
@@ -402,37 +402,73 @@ impl OverlayState {
         }
         None
     }
+}
 
-    fn render_frame(&self, mem_dc: HDC, src_dc: HDC) {
+#[inline]
+fn dim_span(src: &[u8], dst: &mut [u8]) {
+    for (s, d) in src.as_chunks::<4>().0.iter().zip(dst.as_chunks_mut::<4>().0) {
+        d[0] = ((s[0] as u16 * 112) >> 8) as u8;
+        d[1] = ((s[1] as u16 * 112) >> 8) as u8;
+        d[2] = ((s[2] as u16 * 112) >> 8) as u8;
+        d[3] = 255;
+    }
+}
+
+impl OverlayState {
+    fn compose_backdrop(&mut self) {
+        let sel = self.sel_valid().then(|| self.normalized_sel());
+        let w = self.screen.width as usize;
+        let h = self.screen.height as usize;
+        let stride = w * 4;
+        let src = self.screen.bgra.pixels();
+        let dst = self.bmp_back.pixels_mut();
+
+        let Some(r) = sel else {
+            dim_span(src, dst);
+            return;
+        };
+
+        let x0 = (r.left as usize).min(w);
+        let x1 = (r.right as usize).min(w);
+        let y0 = (r.top as usize).min(h);
+        let y1 = (r.bottom as usize).min(h);
+
+        if y0 > 0 {
+            let end = y0 * stride;
+            dim_span(&src[..end], &mut dst[..end]);
+        }
+        let left_bytes = x0 * 4;
+        let right_bytes = x1 * 4;
+        for y in y0..y1 {
+            let row = y * stride;
+            if left_bytes > 0 {
+                dim_span(&src[row..row + left_bytes], &mut dst[row..row + left_bytes]);
+            }
+            if right_bytes > left_bytes {
+                dst[row + left_bytes..row + right_bytes]
+                    .copy_from_slice(&src[row + left_bytes..row + right_bytes]);
+            }
+            if right_bytes < stride {
+                dim_span(
+                    &src[row + right_bytes..row + stride],
+                    &mut dst[row + right_bytes..row + stride],
+                );
+            }
+        }
+        if y1 < h {
+            let start = y1 * stride;
+            dim_span(&src[start..], &mut dst[start..]);
+        }
+    }
+
+    fn render_frame(&mut self, mem_dc: HDC) {
         let w = self.screen.width as i32;
         let h = self.screen.height as i32;
         let s = self.scale;
 
-        unsafe {
-            let old_src = SelectObject(src_dc, self.bmp_dim);
-            let _ = BitBlt(mem_dc, 0, 0, w, h, src_dc, 0, 0, SRCCOPY);
-
-            if self.sel_valid() {
-                let r = self.normalized_sel();
-                SelectObject(src_dc, self.bmp_bright);
-                let _ = BitBlt(
-                    mem_dc,
-                    r.left,
-                    r.top,
-                    r.right - r.left,
-                    r.bottom - r.top,
-                    src_dc,
-                    r.left,
-                    r.top,
-                    SRCCOPY,
-                );
-            }
-            SelectObject(src_dc, old_src);
-            let _ = GdiFlush();
-        }
-
+        self.compose_backdrop();
         let slice = unsafe {
-            std::slice::from_raw_parts_mut(self.back_bits, (w as usize) * (h as usize) * 4)
+            std::slice::from_raw_parts_mut(self.bmp_back.as_mut_ptr(), self.bmp_back.byte_len())
         };
         let mut canvas = Canvas::new(slice, w, h);
 
@@ -1005,11 +1041,6 @@ fn compute_hint_layout(st: &OverlayState, dc: HDC, screen_w: i32) -> HintLayout 
 impl Drop for OverlayState {
     fn drop(&mut self) {
         unsafe {
-            for bmp in [self.bmp_bright, self.bmp_dim, self.bmp_back] {
-                if !bmp.is_invalid() {
-                    let _ = DeleteObject(bmp);
-                }
-            }
             for f in [
                 self.font_ui_bold,
                 self.font_ui_med,
@@ -1025,41 +1056,6 @@ impl Drop for OverlayState {
             cb();
         }
     }
-}
-
-fn create_topdown_dib(width: u32, height: u32, bgra: Option<&[u8]>) -> (HBITMAP, *mut u8) {
-    unsafe {
-        let mut bmi = BITMAPINFO::default();
-        bmi.bmiHeader = BITMAPINFOHEADER {
-            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: width as i32,
-            biHeight: -(height as i32),
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
-            ..Default::default()
-        };
-        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-        let hbmp = CreateDIBSection(HDC::default(), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
-            .unwrap_or_default();
-        if !hbmp.is_invalid() && !bits.is_null() {
-            if let Some(src) = bgra {
-                std::ptr::copy_nonoverlapping(src.as_ptr(), bits as *mut u8, src.len());
-            }
-        }
-        (hbmp, bits as *mut u8)
-    }
-}
-
-fn make_dimmed_bgra(bgra: &[u8]) -> Vec<u8> {
-    let mut dim = vec![0u8; bgra.len()];
-    for (src, dst) in bgra.chunks_exact(4).zip(dim.chunks_exact_mut(4)) {
-        dst[0] = ((src[0] as u16 * 112) >> 8) as u8;
-        dst[1] = ((src[1] as u16 * 112) >> 8) as u8;
-        dst[2] = ((src[2] as u16 * 112) >> 8) as u8;
-        dst[3] = 255;
-    }
-    dim
 }
 
 fn create_ui_font(face_name: &str, px_height: i32, weight: i32, monospace: bool) -> HFONT {
@@ -1137,12 +1133,10 @@ fn query_monitor_scale(mon_rect: RECT) -> f32 {
 fn build_overlay_state(
     screen: CapturedScreen,
     on_close: Option<Box<dyn FnOnce()>>,
-) -> OverlayState {
+) -> Result<OverlayState, String> {
     let scale = query_monitor_scale(screen.monitor_rect);
-    let (bmp_bright, _) = create_topdown_dib(screen.width, screen.height, Some(&screen.bgra));
-    let dim_bgra = make_dimmed_bgra(&screen.bgra);
-    let (bmp_dim, _) = create_topdown_dib(screen.width, screen.height, Some(&dim_bgra));
-    let (bmp_back, back_bits) = create_topdown_dib(screen.width, screen.height, None);
+    let bmp_back = Dib::new(screen.width, screen.height)
+        .map_err(|e| format!("create backbuffer DIB: {e}"))?;
 
     let font_ui_bold = create_ui_font(
         "Segoe UI",
@@ -1169,13 +1163,10 @@ fn build_overlay_state(
         true,
     );
 
-    OverlayState {
+    Ok(OverlayState {
         screen,
         scale,
-        bmp_bright,
-        bmp_dim,
         bmp_back,
-        back_bits,
         font_ui_bold,
         font_ui_med,
         font_mono,
@@ -1190,13 +1181,13 @@ fn build_overlay_state(
         divider_x: 0,
         buttons: Vec::new(),
         on_close_cb: on_close,
-    }
+    })
 }
 
 pub fn render_ui_preview_png(screen: CapturedScreen, out_path: &Path) -> Result<(), String> {
     let w = screen.width;
     let h = screen.height;
-    let mut st = build_overlay_state(screen, None);
+    let mut st = build_overlay_state(screen, None)?;
     st.has_selection = true;
     st.sel = RECT {
         left: (w as i32) / 5,
@@ -1208,32 +1199,21 @@ pub fn render_ui_preview_png(screen: CapturedScreen, out_path: &Path) -> Result<
 
     unsafe {
         let mem_dc = CreateCompatibleDC(HDC::default());
-        let old_mem = SelectObject(mem_dc, st.bmp_back);
-        let src_dc = CreateCompatibleDC(HDC::default());
-        st.render_frame(mem_dc, src_dc);
-        let _ = DeleteDC(src_dc);
+        let old_mem = SelectObject(mem_dc, st.bmp_back.handle());
+        st.render_frame(mem_dc);
         SelectObject(mem_dc, old_mem);
         let _ = DeleteDC(mem_dc);
     }
 
-    let bgra = unsafe {
-        std::slice::from_raw_parts(st.back_bits as *const u8, (w as usize) * (h as usize) * 4)
-    };
-    let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
-    for px in bgra.chunks_exact(4) {
-        rgb.push(px[2]);
-        rgb.push(px[1]);
-        rgb.push(px[0]);
-    }
     let file = std::fs::File::create(out_path).map_err(|e| format!("create png: {e}"))?;
-    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
-    enc.set_color(png::ColorType::Rgb);
-    enc.set_depth(png::BitDepth::Eight);
-    let mut writer = enc.write_header().map_err(|e| format!("png header: {e}"))?;
-    writer
-        .write_image_data(&rgb)
-        .map_err(|e| format!("png write: {e}"))?;
-    Ok(())
+    let mut buf = std::io::BufWriter::new(file);
+    write_bgra_png(
+        st.bmp_back.pixels(),
+        w,
+        (0, 0, w, h),
+        &mut buf,
+        png::Compression::Default,
+    )
 }
 
 thread_local! {
@@ -1266,7 +1246,13 @@ pub fn show_overlay(screen: CapturedScreen, on_close: impl FnOnce() + 'static) {
     ensure_overlay_class(hinst);
 
     let mon = screen.monitor_rect;
-    let state = Box::new(build_overlay_state(screen, Some(Box::new(on_close))));
+    let Ok(built) = build_overlay_state(screen, None) else {
+        on_close();
+        return;
+    };
+    let mut built = built;
+    built.on_close_cb = Some(Box::new(on_close));
+    let state = Box::new(built);
     let state_ptr = Box::into_raw(state);
 
     let class_name: Vec<u16> = "HdrSnipOverlayWnd\0".encode_utf16().collect();
@@ -1361,7 +1347,7 @@ fn execute_action(hwnd: HWND, st: &mut OverlayState, action: ToolbarBtn) {
     }
 }
 
-fn paint_overlay(hwnd: HWND, st: &OverlayState) {
+fn paint_overlay(hwnd: HWND, st: &mut OverlayState) {
     unsafe {
         let mut ps = PAINTSTRUCT::default();
         let hdc = BeginPaint(hwnd, &mut ps);
@@ -1369,14 +1355,12 @@ fn paint_overlay(hwnd: HWND, st: &OverlayState) {
         let h = st.screen.height as i32;
 
         let mem_dc = CreateCompatibleDC(hdc);
-        let old_mem = SelectObject(mem_dc, st.bmp_back);
-        let src_dc = CreateCompatibleDC(hdc);
+        let old_mem = SelectObject(mem_dc, st.bmp_back.handle());
 
-        st.render_frame(mem_dc, src_dc);
+        st.render_frame(mem_dc);
 
         let _ = BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
 
-        let _ = DeleteDC(src_dc);
         SelectObject(mem_dc, old_mem);
         let _ = DeleteDC(mem_dc);
         let _ = EndPaint(hwnd, &ps);

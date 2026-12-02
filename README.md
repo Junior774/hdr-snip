@@ -1,10 +1,10 @@
 # HDR Snip
 
-**A tiny (~374 KB), zero-dependency native Rust screenshot tool for Windows HDR displays — true `#FFFFFF` whites, accurate sRGB colors, and a crisp Keycap Minimal crop overlay.**
+**A tiny (~342 KB), zero-dependency native Rust screenshot tool for Windows HDR displays — true `#FFFFFF` whites, accurate sRGB colors, and a crisp Keycap Minimal crop overlay.**
 
 [![Platform](https://img.shields.io/badge/platform-Windows%2011%20%7C%20Windows%2010%201903%2B-0078D4?style=flat-square)](https://github.com/Junior774/hdr-snip/releases)
 [![Language](https://img.shields.io/badge/built%20with-Rust-DEA584?style=flat-square)](https://www.rust-lang.org/)
-[![Binary](https://img.shields.io/badge/binary-~374%20KB-10B981?style=flat-square)](https://github.com/Junior774/hdr-snip/releases/latest)
+[![Binary](https://img.shields.io/badge/binary-~342%20KB-10B981?style=flat-square)](https://github.com/Junior774/hdr-snip/releases/latest)
 [![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 
 <p align="center">
@@ -20,7 +20,7 @@ If you use Windows with **HDR turned on**, taking a simple screenshot is weirdly
 1. **Classic screenshot tools** (Lightshot, legacy `BitBlt` / 8-bit capture) capture raw HDR luminance into 8-bit sRGB, causing **blown-out whites, glowing halos, and unreadable pastel UI badges**.
 2. **Windows Snipping Tool's "HDR screenshot color corrector"** fixes the overexposure by running a global HDR tone-mapper — which crushes pure `#FFFFFF` white pages (Docs, Notion, IDEs, dashboards) down into a **muddy gray-beige (`~#E3E0DB` / RGB `224`)**.
 
-I didn't want to disable HDR just to take clean screenshots, nor install a bloated runtime. So I built **HDR Snip** as a standalone native Rust binary (~374 KB, ~4 MB idle RAM, 0% CPU) that intercepts `PrintScreen` and `Win + Shift + S` and solves the problem mathematically at the DWM/WinRT level.
+I didn't want to disable HDR just to take clean screenshots, nor install a bloated runtime. So I built **HDR Snip** as a standalone native Rust binary (~342 KB, ~4 MB idle RAM, 0% CPU) that intercepts `PrintScreen` and `Win + Shift + S` and solves the problem mathematically at the DWM/WinRT level.
 
 ---
 
@@ -42,7 +42,7 @@ When you hit `PrintScreen` or `Win + Shift + S`:
 - **Drop-in hotkeys** — seamlessly intercepts `PrintScreen` and `Win + Shift + S` (without popping up the Start Menu or triggering Snipping Tool).
 - **Keycap Minimal UI** — pure-Rust analytical SDF anti-aliased rounded capsules, soft drop shadows, double-contrast borders (legible on both pure white and pure black screens), corner L-brackets, and vector icons.
 - **Multi-resolution & Per-Monitor DPI aware** — works across `1080p`, `1440p`, `4K`, ultrawide, and mixed HDR/SDR multi-monitor setups.
-- **Tiny & self-contained** — single ~374 KB `.exe`, zero external DLLs or runtimes, ~4 MB RAM in the system tray, 0% idle CPU.
+- **Tiny & self-contained** — single ~342 KB `.exe`, zero external DLLs or runtimes, ~4 MB RAM in the system tray, 0% idle CPU.
 - **All-users Windows installer** — one script installs into `C:\ProgramData\hdr-snip\` with shared Startup so every Windows account on the PC gets it automatically.
 
 ---
@@ -102,6 +102,22 @@ The standalone binary is produced at `target\release\hdr-snip.exe`. Run `.\insta
 | **Windows 11 (21H2+)** | Full support | Native borderless FP16 WGC capture, Per-Monitor DPI, all features tested. |
 | **Windows 10 (1903 – 22H2)** | Supported (minor caveat) | HDR FP16 capture works; Windows 10 briefly flashes the system WGC yellow capture border during the ~50 ms grab (`SetIsBorderRequired` was added in Win11). |
 | **Older Windows / Linux / macOS** | Planned | Tracked in [Issues](https://github.com/Junior774/hdr-snip/issues) — contributions welcome! |
+
+---
+
+## FAQ
+
+### Why are Windows 11 HDR screenshots washed out or way too bright?
+Legacy 8-bit capture tools (like Lightshot, `BitBlt`, or older screenshot apps) read raw Windows HDR scRGB luminance directly as 8-bit sRGB without dividing by your monitor's **SDR Content Brightness** multiplier (`SDRWhiteLevel`). On a `240 nits` (`3.00×`) display, normal whites and pastel UI elements clip into blown-out white. **HDR Snip** captures 16-bit float scRGB via WinRT WGC, divides linearly by your exact `SDRWhiteLevel`, and converts to true sRGB.
+
+### Why does Windows Snipping Tool turn white pages gray when HDR is enabled?
+Windows Snipping Tool's *"HDR screenshot color corrector"* applies a global tone-mapping curve designed to preserve specular HDR highlights — which compresses standard `#FFFFFF` (`255`) SDR white backgrounds (Docs, Notion, Chrome, VS Code) down into muddy gray (`~#E3E0DB` / RGB `224`). **HDR Snip** maps your display's SDR white level directly to exact `#FFFFFF` (`255`).
+
+### Does HDR Snip work on mixed HDR + SDR multi-monitor setups?
+Yes. Every time you press `PrintScreen` or `Win + Shift + S`, HDR Snip checks the live HDR state and `SDRWhiteLevel` of the **exact monitor under your cursor** — using 16-bit FP16 scRGB→sRGB on HDR displays and fast native `BGRA8` on SDR displays automatically.
+
+### How much RAM and disk space does it use?
+The standalone binary is **~342 KB** with zero runtime dependencies. In the system tray it uses **~2–4 MB private RAM** and **0% CPU**; while the crop overlay is open, it keeps only 2 full-screen buffers (`~65 MB` even at 4K) and streams PNG/CF_DIB clipboard output without temporary full-frame copies.
 
 ---
 
