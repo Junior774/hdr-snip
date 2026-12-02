@@ -14,7 +14,7 @@ use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SDR_WHITE_LEVEL,
     DISPLAYCONFIG_SOURCE_DEVICE_NAME, QDC_ONLY_ACTIVE_PATHS,
 };
-use windows::Win32::Foundation::{BOOL, LPARAM, POINT, RECT};
+use windows::Win32::Foundation::{BOOL, LPARAM, POINT, RECT, RPC_E_CHANGED_MODE};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_CPU_ACCESS_READ,
@@ -30,8 +30,10 @@ use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
 };
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
-use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
+use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
 use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+
+use crate::dib::Dib;
 
 const LUT_MAX: usize = 16384;
 
@@ -75,54 +77,24 @@ impl Default for DisplayHdrInfo {
     }
 }
 
-#[derive(Clone)]
 pub struct CapturedScreen {
     pub width: u32,
     pub height: u32,
     pub monitor_rect: RECT,
-
-    pub bgra: Vec<u8>,
+    pub bgra: Dib,
     pub hdr_info: DisplayHdrInfo,
     pub capture_ms: f64,
 }
 
 impl CapturedScreen {
-    pub fn crop_rgba(&self, rect: RECT) -> (u32, u32, Vec<u8>) {
-        let x0 = rect.left.clamp(0, self.width as i32) as u32;
-        let y0 = rect.top.clamp(0, self.height as i32) as u32;
-        let x1 = rect.right.clamp(0, self.width as i32) as u32;
-        let y1 = rect.bottom.clamp(0, self.height as i32) as u32;
-        let cw = x1.saturating_sub(x0).max(1);
-        let ch = y1.saturating_sub(y0).max(1);
-        let mut rgba = Vec::with_capacity((cw * ch * 4) as usize);
-        let stride = (self.width * 4) as usize;
-        for y in y0..(y0 + ch) {
-            let row_start = (y as usize) * stride + (x0 as usize) * 4;
-            let row = &self.bgra[row_start..row_start + (cw as usize) * 4];
-            for px in row.chunks_exact(4) {
-                rgba.push(px[2]);
-                rgba.push(px[1]);
-                rgba.push(px[0]);
-                rgba.push(255);
-            }
-        }
-        (cw, ch, rgba)
-    }
-
-    pub fn crop_bgra(&self, rect: RECT) -> (u32, u32, Vec<u8>) {
-        let x0 = rect.left.clamp(0, self.width as i32) as u32;
-        let y0 = rect.top.clamp(0, self.height as i32) as u32;
-        let x1 = rect.right.clamp(0, self.width as i32) as u32;
-        let y1 = rect.bottom.clamp(0, self.height as i32) as u32;
-        let cw = x1.saturating_sub(x0).max(1);
-        let ch = y1.saturating_sub(y0).max(1);
-        let mut out = Vec::with_capacity((cw * ch * 4) as usize);
-        let stride = (self.width * 4) as usize;
-        for y in y0..(y0 + ch) {
-            let row_start = (y as usize) * stride + (x0 as usize) * 4;
-            out.extend_from_slice(&self.bgra[row_start..row_start + (cw as usize) * 4]);
-        }
-        (cw, ch, out)
+    pub fn clamp_crop(&self, rect: RECT) -> (u32, u32, u32, u32) {
+        let max_w = self.width as i32;
+        let max_h = self.height as i32;
+        let x0 = rect.left.clamp(0, max_w.saturating_sub(1)) as u32;
+        let y0 = rect.top.clamp(0, max_h.saturating_sub(1)) as u32;
+        let x1 = rect.right.clamp(x0 as i32 + 1, max_w) as u32;
+        let y1 = rect.bottom.clamp(y0 as i32 + 1, max_h) as u32;
+        (x0, y0, x1 - x0, y1 - y0)
     }
 }
 
@@ -276,14 +248,32 @@ pub fn query_display_hdr_info(target_device: &str) -> DisplayHdrInfo {
     }
 }
 
+struct CaptureApartment(bool);
+
+impl CaptureApartment {
+    fn enter() -> Result<Self> {
+        match unsafe { RoInitialize(RO_INIT_MULTITHREADED) } {
+            Ok(()) => Ok(Self(true)),
+            Err(err) if err.code() == RPC_E_CHANGED_MODE => Ok(Self(false)),
+            Err(err) => Err(err),
+        }
+    }
+}
+
+impl Drop for CaptureApartment {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { RoUninitialize() };
+        }
+    }
+}
+
 pub fn capture_active_monitor() -> Result<CapturedScreen> {
     let t0 = Instant::now();
     let (hmon, mon_rect, dev_name) = target_monitor_under_cursor();
     let hdr_info = query_display_hdr_info(&dev_name);
 
-    unsafe {
-        let _ = RoInitialize(RO_INIT_MULTITHREADED);
-    }
+    let _apartment = CaptureApartment::enter()?;
 
     let mut d3d_dev: Option<ID3D11Device> = None;
     let mut d3d_ctx: Option<ID3D11DeviceContext> = None;
@@ -355,13 +345,14 @@ pub fn capture_active_monitor() -> Result<CapturedScreen> {
 
     unsafe { d3d_ctx.CopyResource(&staging, &tex) };
 
+    let mut bitmap = Dib::new(desc.Width, desc.Height)?;
     let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
     unsafe { d3d_ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))? };
 
     let w = desc.Width as usize;
     let h = desc.Height as usize;
     let pitch = mapped.RowPitch as usize;
-    let mut bgra = vec![0u8; w * h * 4];
+    let bgra = bitmap.pixels_mut();
 
     if hdr_info.hdr_enabled {
         let lut = linear_to_srgb_lut();
@@ -398,7 +389,7 @@ pub fn capture_active_monitor() -> Result<CapturedScreen> {
                 let src = std::slice::from_raw_parts(base.add(y * pitch), w * 4);
                 let dst = &mut bgra[y * w * 4..(y + 1) * w * 4];
                 dst.copy_from_slice(src);
-                for px in dst.chunks_exact_mut(4) {
+                for px in dst.as_chunks_mut::<4>().0 {
                     px[3] = 255;
                 }
             }
@@ -414,7 +405,7 @@ pub fn capture_active_monitor() -> Result<CapturedScreen> {
         width: desc.Width,
         height: desc.Height,
         monitor_rect: mon_rect,
-        bgra,
+        bgra: bitmap,
         hdr_info,
         capture_ms: t0.elapsed().as_secs_f64() * 1000.0,
     })

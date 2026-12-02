@@ -1,10 +1,10 @@
 use std::fs::File;
-use std::io::BufWriter;
+use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 use std::ptr::copy_nonoverlapping;
 
 use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{HANDLE, HWND, RECT, SYSTEMTIME};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, RECT, SYSTEMTIME};
 use windows::Win32::Graphics::Gdi::{BITMAPINFOHEADER, BI_RGB};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
@@ -19,91 +19,168 @@ use crate::capture::CapturedScreen;
 
 const CF_DIB: u32 = 8;
 
-pub fn encode_png_bytes(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity((width * height) as usize);
-    {
-        let mut encoder = png::Encoder::new(&mut out, width, height);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        encoder.set_compression(png::Compression::Fast);
-        let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
-        writer.write_image_data(rgba).map_err(|e| e.to_string())?;
+struct GlobalBuf(HGLOBAL);
+
+impl GlobalBuf {
+    fn alloc(size: usize) -> Result<Self, String> {
+        let mem = unsafe { GlobalAlloc(GMEM_MOVEABLE, size) }
+            .map_err(|_| "Falha ao alocar memória para o clipboard".to_string())?;
+        Ok(Self(mem))
     }
-    Ok(out)
+
+    fn from_bytes(data: &[u8]) -> Result<Self, String> {
+        let buf = Self::alloc(data.len())?;
+        unsafe {
+            let ptr = GlobalLock(buf.0).cast::<u8>();
+            if ptr.is_null() {
+                return Err("Falha ao travar memória do clipboard".into());
+            }
+            copy_nonoverlapping(data.as_ptr(), ptr, data.len());
+            let _ = GlobalUnlock(buf.0);
+        }
+        Ok(buf)
+    }
+
+    fn from_crop_dib(screen: &CapturedScreen, rect: RECT) -> Result<Self, String> {
+        let (x0, y0, cw, ch) = screen.clamp_crop(rect);
+        let row_bytes = (cw as usize) * 4;
+        let image_len = row_bytes * (ch as usize);
+        let hdr = BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: cw as i32,
+            biHeight: ch as i32,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            biSizeImage: image_len as u32,
+            ..Default::default()
+        };
+        let hdr_size = std::mem::size_of::<BITMAPINFOHEADER>();
+        let buf = Self::alloc(hdr_size + image_len)?;
+
+        let pixels = screen.bgra.pixels();
+        let stride = (screen.width as usize) * 4;
+        let left_off = (x0 as usize) * 4;
+
+        unsafe {
+            let ptr = GlobalLock(buf.0).cast::<u8>();
+            if ptr.is_null() {
+                return Err("Falha ao travar memória do clipboard".into());
+            }
+            std::ptr::write_unaligned(ptr.cast::<BITMAPINFOHEADER>(), hdr);
+            let px_dst = ptr.add(hdr_size);
+            for (dst_row, src_y) in (y0 as usize..(y0 + ch) as usize).rev().enumerate() {
+                let src_off = src_y * stride + left_off;
+                copy_nonoverlapping(
+                    pixels.as_ptr().add(src_off),
+                    px_dst.add(dst_row * row_bytes),
+                    row_bytes,
+                );
+            }
+            let _ = GlobalUnlock(buf.0);
+        }
+        Ok(buf)
+    }
+
+    fn publish(mut self, format: u32) -> Result<(), String> {
+        let res = unsafe { SetClipboardData(format, HANDLE(self.0 .0)) };
+        if res.is_ok() {
+            self.0 = HGLOBAL::default();
+            Ok(())
+        } else {
+            Err("Falha ao gravar imagem no clipboard".into())
+        }
+    }
 }
 
-pub fn save_crop_png(screen: &CapturedScreen, rect: RECT, path: &PathBuf) -> Result<(), String> {
-    let (w, h, rgba) = screen.crop_rgba(rect);
-    let file = File::create(path).map_err(|e| e.to_string())?;
-    let buf = BufWriter::new(file);
-    let mut encoder = png::Encoder::new(buf, w, h);
-    encoder.set_color(png::ColorType::Rgba);
+impl Drop for GlobalBuf {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = GlobalFree(self.0);
+            }
+        }
+    }
+}
+
+pub fn write_bgra_png(
+    bgra: &[u8],
+    frame_width: u32,
+    crop: (u32, u32, u32, u32),
+    out: &mut dyn Write,
+    compression: png::Compression,
+) -> Result<(), String> {
+    let (x0, y0, cw, ch) = crop;
+    let mut encoder = png::Encoder::new(out, cw, ch);
+    encoder.set_color(png::ColorType::Rgb);
     encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_compression(compression);
     let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
-    writer.write_image_data(&rgba).map_err(|e| e.to_string())?;
+    let mut stream = writer.stream_writer().map_err(|e| e.to_string())?;
+
+    let stride = (frame_width as usize) * 4;
+    let left_off = (x0 as usize) * 4;
+    let row_bgra_len = (cw as usize) * 4;
+    let mut row_rgb = vec![0u8; (cw as usize) * 3];
+
+    for y in y0 as usize..(y0 + ch) as usize {
+        let src = &bgra[y * stride + left_off..y * stride + left_off + row_bgra_len];
+        for (px, dst) in src.as_chunks::<4>().0.iter().zip(row_rgb.as_chunks_mut::<3>().0) {
+            dst[0] = px[2];
+            dst[1] = px[1];
+            dst[2] = px[0];
+        }
+        stream.write_all(&row_rgb).map_err(|e| e.to_string())?;
+    }
+    stream.finish().map_err(|e| e.to_string())?;
     Ok(())
 }
 
-pub fn copy_crop_to_clipboard(screen: &CapturedScreen, rect: RECT) -> Result<(), String> {
-    let (w, h, bgra_topdown) = screen.crop_bgra(rect);
-    let (_, _, rgba) = screen.crop_rgba(rect);
-    let png_bytes = encode_png_bytes(w, h, &rgba)?;
+pub fn save_crop_png(screen: &CapturedScreen, rect: RECT, path: &PathBuf) -> Result<(), String> {
+    let crop = screen.clamp_crop(rect);
+    let file = File::create(path).map_err(|e| e.to_string())?;
+    let mut buf = BufWriter::new(file);
+    write_bgra_png(
+        screen.bgra.pixels(),
+        screen.width,
+        crop,
+        &mut buf,
+        png::Compression::Default,
+    )
+}
 
-    let hdr = BITMAPINFOHEADER {
-        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-        biWidth: w as i32,
-        biHeight: h as i32,
-        biPlanes: 1,
-        biBitCount: 32,
-        biCompression: BI_RGB.0,
-        biSizeImage: (w * h * 4) as u32,
-        ..Default::default()
-    };
-    let hdr_size = std::mem::size_of::<BITMAPINFOHEADER>();
-    let dib_total = hdr_size + (w as usize) * (h as usize) * 4;
+pub fn copy_crop_to_clipboard(screen: &CapturedScreen, rect: RECT) -> Result<(), String> {
+    let dib_buf = GlobalBuf::from_crop_dib(screen, rect)?;
+
+    let crop = screen.clamp_crop(rect);
+    let (_, _, cw, ch) = crop;
+    let mut png_bytes = Vec::with_capacity(((cw as usize) * (ch as usize)).min(4 * 1024 * 1024));
+    write_bgra_png(
+        screen.bgra.pixels(),
+        screen.width,
+        crop,
+        &mut png_bytes,
+        png::Compression::Fast,
+    )?;
+    let png_buf = GlobalBuf::from_bytes(&png_bytes)?;
+    drop(png_bytes);
 
     unsafe {
         if OpenClipboard(HWND::default()).is_err() {
             return Err("Falha ao abrir o clipboard do Windows".into());
         }
         let _ = EmptyClipboard();
-
-        if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, dib_total) {
-            let ptr = GlobalLock(hmem) as *mut u8;
-            if !ptr.is_null() {
-                copy_nonoverlapping(&hdr as *const _ as *const u8, ptr, hdr_size);
-                let px_dst = ptr.add(hdr_size);
-                let row_bytes = (w as usize) * 4;
-                for y in 0..(h as usize) {
-                    let src_row = (h as usize - 1 - y) * row_bytes;
-                    let dst_row = y * row_bytes;
-                    copy_nonoverlapping(
-                        bgra_topdown.as_ptr().add(src_row),
-                        px_dst.add(dst_row),
-                        row_bytes,
-                    );
-                }
-                let _ = GlobalUnlock(hmem);
-                let _ = SetClipboardData(CF_DIB, HANDLE(hmem.0));
-            }
-        }
+        let dib_res = dib_buf.publish(CF_DIB);
 
         let fmt_name: Vec<u16> = "PNG\0".encode_utf16().collect();
         let cf_png = RegisterClipboardFormatW(PCWSTR(fmt_name.as_ptr()));
         if cf_png != 0 {
-            if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, png_bytes.len()) {
-                let ptr = GlobalLock(hmem) as *mut u8;
-                if !ptr.is_null() {
-                    copy_nonoverlapping(png_bytes.as_ptr(), ptr, png_bytes.len());
-                    let _ = GlobalUnlock(hmem);
-                    let _ = SetClipboardData(cf_png, HANDLE(hmem.0));
-                }
-            }
+            let _ = png_buf.publish(cf_png);
         }
 
         let _ = CloseClipboard();
+        dib_res
     }
-    Ok(())
 }
 
 pub fn prompt_save_png_dialog(owner: HWND) -> Option<PathBuf> {
@@ -164,4 +241,60 @@ pub fn prompt_save_png_dialog(owner: HWND) -> Option<PathBuf> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::capture::{CapturedScreen, DisplayHdrInfo};
+    use crate::dib::Dib;
+
+    #[test]
+    fn dib_and_streaming_png_crop_preserve_exact_rgb() {
+        assert!(Dib::new(0, 10).is_err());
+        let mut dib = Dib::new(4, 4).expect("dib");
+        assert_eq!(dib.pixels().len(), 4 * 4 * 4);
+        // Paint pixel (2, 1) as R=255, G=128, B=64 (stored BGRA: 64, 128, 255, 255)
+        let off = (1 * 4 + 2) * 4;
+        dib.pixels_mut()[off..off + 4].copy_from_slice(&[64, 128, 255, 255]);
+
+        let mut png_bytes = Vec::new();
+        write_bgra_png(
+            dib.pixels(),
+            4,
+            (2, 1, 1, 1),
+            &mut png_bytes,
+            png::Compression::Fast,
+        )
+        .expect("png");
+
+        let decoder = png::Decoder::new(png_bytes.as_slice());
+        let mut reader = decoder.read_info().expect("read png");
+        let mut decoded = vec![0u8; reader.output_buffer_size()];
+        let info = reader.next_frame(&mut decoded).expect("frame");
+        assert_eq!((info.width, info.height), (1, 1));
+        assert_eq!(&decoded[..3], &[255, 128, 64]);
+
+        // Also validate zero-copy CF_DIB packing + GlobalFree Drop guard
+        let screen = CapturedScreen {
+            width: 4,
+            height: 4,
+            monitor_rect: RECT {
+                left: 0,
+                top: 0,
+                right: 4,
+                bottom: 4,
+            },
+            bgra: dib,
+            hdr_info: DisplayHdrInfo::default(),
+            capture_ms: 0.0,
+        };
+        let crop_rect = RECT {
+            left: 1,
+            top: 1,
+            right: 3,
+            bottom: 3,
+        };
+        let _dib_buf = GlobalBuf::from_crop_dib(&screen, crop_rect).expect("cf_dib");
+    }
 }

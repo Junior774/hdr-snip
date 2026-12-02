@@ -2,6 +2,7 @@
 
 mod capture;
 mod clipboard;
+mod dib;
 mod overlay;
 mod ui_draw;
 
