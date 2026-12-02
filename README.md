@@ -105,6 +105,22 @@ The standalone binary is produced at `target\release\hdr-snip.exe`. Run `.\insta
 
 ---
 
+## FAQ
+
+### Why are Windows 11 HDR screenshots washed out or way too bright?
+Legacy 8-bit capture tools (like Lightshot, `BitBlt`, or older screenshot apps) read raw Windows HDR scRGB luminance directly as 8-bit sRGB without dividing by your monitor's **SDR Content Brightness** multiplier (`SDRWhiteLevel`). On a `240 nits` (`3.00×`) display, normal whites and pastel UI elements clip into blown-out white. **HDR Snip** captures 16-bit float scRGB via WinRT WGC, divides linearly by your exact `SDRWhiteLevel`, and converts to true sRGB.
+
+### Why does Windows Snipping Tool turn white pages gray when HDR is enabled?
+Windows Snipping Tool's *"HDR screenshot color corrector"* applies a global tone-mapping curve designed to preserve specular HDR highlights — which compresses standard `#FFFFFF` (`255`) SDR white backgrounds (Docs, Notion, Chrome, VS Code) down into muddy gray (`~#E3E0DB` / RGB `224`). **HDR Snip** maps your display's SDR white level directly to exact `#FFFFFF` (`255`).
+
+### Does HDR Snip work on mixed HDR + SDR multi-monitor setups?
+Yes. Every time you press `PrintScreen` or `Win + Shift + S`, HDR Snip checks the live HDR state and `SDRWhiteLevel` of the **exact monitor under your cursor** — using 16-bit FP16 scRGB→sRGB on HDR displays and fast native `BGRA8` on SDR displays automatically.
+
+### How much RAM and disk space does it use?
+The standalone binary is **~342 KB** with zero runtime dependencies. In the system tray it uses **~2–4 MB private RAM** and **0% CPU**; while the crop overlay is open, it keeps only 2 full-screen buffers (`~65 MB` even at 4K) and streams PNG/CF_DIB clipboard output without temporary full-frame copies.
+
+---
+
 ## Contributing
 
 Issues, PRs, and ideas are very welcome! Check the [open issues](https://github.com/Junior774/hdr-snip/issues) if you'd like to help with:
