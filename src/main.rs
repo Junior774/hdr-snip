@@ -7,7 +7,7 @@ mod overlay;
 mod ui_draw;
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU16, AtomicU32, Ordering};
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
@@ -27,13 +27,14 @@ use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CallNextHookEx, CreateIconIndirect, CreatePopupMenu, CreateWindowExW,
-    DefWindowProcW, DestroyIcon, DestroyMenu, DispatchMessageW, GetCursorPos, GetMessageW,
-    PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetWindowsHookExW,
-    TrackPopupMenu, TranslateMessage, UnhookWindowsHookEx, HHOOK, HICON, ICONINFO, KBDLLHOOKSTRUCT,
-    MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, WH_KEYBOARD_LL, WM_APP, WM_COMMAND, WM_DESTROY, WM_KEYDOWN, WM_KEYUP,
-    WM_LBUTTONUP, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW,
+    AppendMenuW, CallNextHookEx, ChangeWindowMessageFilterEx, CreateIconIndirect, CreatePopupMenu,
+    CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DispatchMessageW, GetCursorPos,
+    GetMessageW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+    SetForegroundWindow, SetWindowsHookExW, TrackPopupMenu, TranslateMessage, UnhookWindowsHookEx,
+    HHOOK, HICON, ICONINFO, KBDLLHOOKSTRUCT, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING,
+    MF_UNCHECKED, MSG, MSGFLT_ALLOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WH_KEYBOARD_LL, WM_APP,
+    WM_COMMAND, WM_DESTROY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONUP, WM_RBUTTONUP, WM_SYSKEYDOWN,
+    WM_SYSKEYUP, WNDCLASSW,
 };
 
 const WM_TRAY_ICON: u32 = WM_APP + 1;
@@ -44,6 +45,8 @@ const CMD_TOGGLE_PAUSE: usize = 1002;
 const CMD_EXIT: usize = 1003;
 
 static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
+static TRAY_ICON_HANDLE: AtomicIsize = AtomicIsize::new(0);
+static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 static OVERLAY_OPEN: AtomicBool = AtomicBool::new(false);
 static PAUSED: AtomicBool = AtomicBool::new(false);
 static HOOK_HANDLE: AtomicIsize = AtomicIsize::new(0);
@@ -331,7 +334,17 @@ unsafe extern "system" fn main_wnd_proc(
             PostQuitMessage(0);
             LRESULT(0)
         }
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        _ => {
+            let taskbar_msg = WM_TASKBAR_CREATED.load(Ordering::Relaxed);
+            if taskbar_msg != 0 && msg == taskbar_msg {
+                let raw_icon = TRAY_ICON_HANDLE.load(Ordering::Relaxed);
+                if raw_icon != 0 {
+                    add_tray_icon(hwnd, HICON(raw_icon as *mut _));
+                }
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
     }
 }
 
@@ -339,6 +352,7 @@ fn main() {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
+    capture::ensure_winrt_initialized();
 
     let args: Vec<String> = std::env::args().collect();
     if args.len() >= 3 && args[1] == "--test-ui" {
@@ -393,10 +407,17 @@ fn main() {
     let mutex_name: Vec<u16> = "Local\\HdrSnipSingleInstanceMutex\0"
         .encode_utf16()
         .collect();
-    let _mutex = unsafe { CreateMutexW(None, false, PCWSTR(mutex_name.as_ptr())) };
-    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+    let mutex = unsafe { CreateMutexW(None, false, PCWSTR(mutex_name.as_ptr())) };
+    if mutex.is_err() || unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
         return;
     }
+    let _mutex = mutex;
+
+    let taskbar_str: Vec<u16> = "TaskbarCreated\0".encode_utf16().collect();
+    WM_TASKBAR_CREATED.store(
+        unsafe { RegisterWindowMessageW(PCWSTR(taskbar_str.as_ptr())) },
+        Ordering::Relaxed,
+    );
 
     let hinst: HINSTANCE = unsafe { GetModuleHandleW(None).unwrap_or_default().into() };
     let class_name: Vec<u16> = "HdrSnipMainHiddenWnd\0".encode_utf16().collect();
@@ -428,8 +449,15 @@ fn main() {
         .expect("Failed to create hidden message window")
     };
     MAIN_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
+    let taskbar_msg = WM_TASKBAR_CREATED.load(Ordering::Relaxed);
+    if taskbar_msg != 0 {
+        unsafe {
+            let _ = ChangeWindowMessageFilterEx(hwnd, taskbar_msg, MSGFLT_ALLOW, None);
+        }
+    }
 
     let icon = create_tray_icon();
+    TRAY_ICON_HANDLE.store(icon.0 as isize, Ordering::Relaxed);
     add_tray_icon(hwnd, icon);
 
     let hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), hinst, 0) }
