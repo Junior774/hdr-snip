@@ -1,8 +1,9 @@
+use std::cell::Cell;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use half::f16;
-use windows::core::{Interface, Result};
+use windows::core::{Error, Interface, Result};
 use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem};
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
@@ -14,13 +15,16 @@ use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SDR_WHITE_LEVEL,
     DISPLAYCONFIG_SOURCE_DEVICE_NAME, QDC_ONLY_ACTIVE_PATHS,
 };
-use windows::Win32::Foundation::{BOOL, LPARAM, POINT, RECT, RPC_E_CHANGED_MODE};
+use windows::Win32::Foundation::{
+    BOOL, E_FAIL, LPARAM, POINT, RECT, RPC_E_CHANGED_MODE,
+};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_CPU_ACCESS_READ,
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_SDK_VERSION,
     D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
 };
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16B16A16_FLOAT;
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, HDC, HMONITOR, MONITORINFOEXW,
@@ -30,7 +34,7 @@ use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
 };
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
-use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
+use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_SINGLETHREADED};
 use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
 use crate::dib::Dib;
@@ -179,7 +183,8 @@ pub fn query_display_hdr_info(target_device: &str) -> DisplayHdrInfo {
         }
 
         let mut fallback: Option<DisplayHdrInfo> = None;
-        for path in &paths[..num_paths as usize] {
+        let path_count = (num_paths as usize).min(paths.len());
+        for path in &paths[..path_count] {
             let mut src_name = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
                 header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
                     r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
@@ -248,23 +253,49 @@ pub fn query_display_hdr_info(target_device: &str) -> DisplayHdrInfo {
     }
 }
 
-struct CaptureApartment(bool);
-
-impl CaptureApartment {
-    fn enter() -> Result<Self> {
-        match unsafe { RoInitialize(RO_INIT_MULTITHREADED) } {
-            Ok(()) => Ok(Self(true)),
-            Err(err) if err.code() == RPC_E_CHANGED_MODE => Ok(Self(false)),
-            Err(err) => Err(err),
+// Initialize WinRT once per thread (STA) and never call `RoUninitialize()` between captures.
+// `windows-rs` caches WinRT activation factories (`FactoryCache`) in process-global statics
+// (e.g. for `Direct3D11CaptureFramePool::CreateFreeThreaded`), so tearing down the WinRT
+// runtime between captures leaves dangling COM factory pointers and causes 0xC0000005 on reuse.
+pub fn ensure_winrt_initialized() {
+    thread_local! {
+        static WINRT_THREAD_INIT: Cell<bool> = const { Cell::new(false) };
+    }
+    WINRT_THREAD_INIT.with(|init| {
+        if !init.get() {
+            unsafe {
+                if let Err(err) = RoInitialize(RO_INIT_SINGLETHREADED) {
+                    if err.code() != RPC_E_CHANGED_MODE {
+                        let _ = err;
+                    }
+                }
+            }
+            init.set(true);
         }
+    });
+}
+
+struct CaptureCleanup {
+    session: windows::Graphics::Capture::GraphicsCaptureSession,
+    pool: Direct3D11CaptureFramePool,
+}
+
+impl Drop for CaptureCleanup {
+    fn drop(&mut self) {
+        let _ = self.session.Close();
+        let _ = self.pool.Close();
     }
 }
 
-impl Drop for CaptureApartment {
-    fn drop(&mut self) {
-        if self.0 {
-            unsafe { RoUninitialize() };
-        }
+#[inline]
+fn f16_to_lut_index(bits: u16, inv_mult: f32, scale: f32) -> usize {
+    let lin = f16::from_bits(bits).to_f32() * inv_mult;
+    if !lin.is_finite() || lin <= 0.0 {
+        0
+    } else if lin >= 1.0 {
+        LUT_MAX
+    } else {
+        ((lin * scale + 0.5) as usize).min(LUT_MAX)
     }
 }
 
@@ -273,7 +304,7 @@ pub fn capture_active_monitor() -> Result<CapturedScreen> {
     let (hmon, mon_rect, dev_name) = target_monitor_under_cursor();
     let hdr_info = query_display_hdr_info(&dev_name);
 
-    let _apartment = CaptureApartment::enter()?;
+    ensure_winrt_initialized();
 
     let mut d3d_dev: Option<ID3D11Device> = None;
     let mut d3d_ctx: Option<ID3D11DeviceContext> = None;
@@ -290,8 +321,8 @@ pub fn capture_active_monitor() -> Result<CapturedScreen> {
             Some(&mut d3d_ctx),
         )?;
     }
-    let d3d_dev = d3d_dev.unwrap();
-    let d3d_ctx = d3d_ctx.unwrap();
+    let d3d_dev = d3d_dev.ok_or_else(|| Error::from(E_FAIL))?;
+    let d3d_ctx = d3d_ctx.ok_or_else(|| Error::from(E_FAIL))?;
     let dxgi_dev: IDXGIDevice = d3d_dev.cast()?;
     let winrt_dev: IDirect3DDevice =
         unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi_dev)?.cast()? };
@@ -309,6 +340,10 @@ pub fn capture_active_monitor() -> Result<CapturedScreen> {
 
     let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&winrt_dev, pixel_format, 2, size)?;
     let session = pool.CreateCaptureSession(&item)?;
+    let _cleanup = CaptureCleanup {
+        session: session.clone(),
+        pool: pool.clone(),
+    };
     let _ = session.SetIsBorderRequired(false);
     let _ = session.SetIsCursorCaptureEnabled(false);
     session.StartCapture()?;
@@ -319,9 +354,7 @@ pub fn capture_active_monitor() -> Result<CapturedScreen> {
             break f;
         }
         if Instant::now() >= deadline {
-            let _ = session.Close();
-            let _ = pool.Close();
-            return Err(windows::core::Error::from_win32());
+            return Err(Error::from(E_FAIL));
         }
         std::thread::sleep(Duration::from_millis(5));
     };
@@ -341,47 +374,54 @@ pub fn capture_active_monitor() -> Result<CapturedScreen> {
 
     let mut staging: Option<ID3D11Texture2D> = None;
     unsafe { d3d_dev.CreateTexture2D(&staging_desc, None, Some(&mut staging))? };
-    let staging = staging.unwrap();
+    let staging = staging.ok_or_else(|| Error::from(E_FAIL))?;
 
     unsafe { d3d_ctx.CopyResource(&staging, &tex) };
 
     let mut bitmap = Dib::new(desc.Width, desc.Height)?;
     let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
     unsafe { d3d_ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))? };
+    if mapped.pData.is_null() {
+        unsafe { d3d_ctx.Unmap(&staging, 0) };
+        let _ = frame.Close();
+        return Err(Error::from(E_FAIL));
+    }
 
     let w = desc.Width as usize;
     let h = desc.Height as usize;
     let pitch = mapped.RowPitch as usize;
     let bgra = bitmap.pixels_mut();
 
-    if hdr_info.hdr_enabled {
-        let lut = linear_to_srgb_lut();
-        let inv_mult = 1.0f32 / hdr_info.sdr_white_mult.max(0.5);
-        let scale = LUT_MAX as f32;
-        unsafe {
-            let base = mapped.pData as *const u8;
-            for y in 0..h {
-                let row_ptr = base.add(y * pitch) as *const u16;
-                let row_u16 = std::slice::from_raw_parts(row_ptr, w * 4);
-                let dst = &mut bgra[y * w * 4..(y + 1) * w * 4];
-                for x in 0..w {
-                    let si = x * 4;
-                    let di = x * 4;
-                    let r_lin = (f16::from_bits(row_u16[si]).to_f32() * inv_mult).clamp(0.0, 1.0);
-                    let g_lin =
-                        (f16::from_bits(row_u16[si + 1]).to_f32() * inv_mult).clamp(0.0, 1.0);
-                    let b_lin =
-                        (f16::from_bits(row_u16[si + 2]).to_f32() * inv_mult).clamp(0.0, 1.0);
-                    let r = lut[(r_lin * scale + 0.5) as usize];
-                    let g = lut[(g_lin * scale + 0.5) as usize];
-                    let b = lut[(b_lin * scale + 0.5) as usize];
-                    dst[di] = b;
-                    dst[di + 1] = g;
-                    dst[di + 2] = r;
-                    dst[di + 3] = 255;
+    let copy_res: Result<()> = if desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+        if pitch < w * 8 {
+            Err(Error::from(E_FAIL))
+        } else {
+            let lut = linear_to_srgb_lut();
+            let inv_mult = 1.0f32 / hdr_info.sdr_white_mult.max(0.5);
+            let scale = LUT_MAX as f32;
+            unsafe {
+                let base = mapped.pData as *const u8;
+                for y in 0..h {
+                    let row_ptr = base.add(y * pitch) as *const u16;
+                    let row_u16 = std::slice::from_raw_parts(row_ptr, w * 4);
+                    let dst = &mut bgra[y * w * 4..(y + 1) * w * 4];
+                    for x in 0..w {
+                        let si = x * 4;
+                        let di = x * 4;
+                        let r = lut[f16_to_lut_index(row_u16[si], inv_mult, scale)];
+                        let g = lut[f16_to_lut_index(row_u16[si + 1], inv_mult, scale)];
+                        let b = lut[f16_to_lut_index(row_u16[si + 2], inv_mult, scale)];
+                        dst[di] = b;
+                        dst[di + 1] = g;
+                        dst[di + 2] = r;
+                        dst[di + 3] = 255;
+                    }
                 }
             }
+            Ok(())
         }
+    } else if pitch < w * 4 {
+        Err(Error::from(E_FAIL))
     } else {
         unsafe {
             let base = mapped.pData as *const u8;
@@ -394,12 +434,12 @@ pub fn capture_active_monitor() -> Result<CapturedScreen> {
                 }
             }
         }
-    }
+        Ok(())
+    };
 
     unsafe { d3d_ctx.Unmap(&staging, 0) };
     let _ = frame.Close();
-    let _ = session.Close();
-    let _ = pool.Close();
+    copy_res?;
 
     Ok(CapturedScreen {
         width: desc.Width,
@@ -409,4 +449,23 @@ pub fn capture_active_monitor() -> Result<CapturedScreen> {
         hdr_info,
         capture_ms: t0.elapsed().as_secs_f64() * 1000.0,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn consecutive_captures_keep_winrt_factory_cache_valid() {
+        // Regression test for v0.3.0 crash (0xC0000005 at FactoryCache::call after RoUninitialize)
+        for i in 0..5 {
+            let screen = capture_active_monitor()
+                .unwrap_or_else(|e| panic!("capture #{i} failed: {e:?}"));
+            assert!(screen.width > 0 && screen.height > 0);
+            assert_eq!(
+                screen.bgra.pixels().len(),
+                (screen.width as usize) * (screen.height as usize) * 4
+            );
+        }
+    }
 }
